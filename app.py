@@ -34,6 +34,20 @@ def laplace_prob_up(spot, target, mu, b):
 # ---------------------------------------------------------
 @st.cache_data(ttl=60)
 def fetch_data(market_type, symbol, interval="15m", limit=1000):
+    period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
+    period = period_map.get(interval, "1mo")
+
+    def fetch_from_yf(yf_symbol):
+        ticker = yf.Ticker(yf_symbol)
+        df = ticker.history(period=period, interval=interval)
+        if df.empty:
+            return None
+        df = df.reset_index()
+        time_col = "Datetime" if "Datetime" in df.columns else "Date"
+        df["timestamp"] = pd.to_datetime(df[time_col])
+        df["price"] = df["Close"].astype(float)
+        return df[["timestamp", "price"]].dropna().sort_values("timestamp").reset_index(drop=True)
+
     try:
         if market_type == "Crypto (Bybit)":
             bybit_interval_map = {
@@ -41,7 +55,6 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
                 "1h": "60", "2h": "120", "4h": "240", "1d": "D"
             }
             b_interval = bybit_interval_map.get(interval, "15")
-            
             url = "https://api.bybit.com/v5/market/kline"
             params = {
                 "category": "spot",
@@ -49,46 +62,37 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
                 "interval": b_interval,
                 "limit": min(limit, 1000)
             }
-            res = requests.get(url, params=params, timeout=10).json()
-            
-            if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-                raw_list = res["result"]["list"]
-                df = pd.DataFrame(raw_list, columns=[
-                    "timestamp", "open", "high", "low", "close", "volume", "turnover"
-                ])
-                df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
-                df["price"] = df["close"].astype(float)
-                return df[["timestamp", "price"]].sort_values("timestamp").reset_index(drop=True), None
-            
-            # خط دفاع احتياطي عبر Yahoo Finance في حال حظر IP الخادم
+            try:
+                resp = requests.get(url, params=params, timeout=10)
+                if resp.status_code == 200:
+                    res = resp.json()
+                    if res.get("retCode") == 0 and res.get("result", {}).get("list"):
+                        raw_list = res["result"]["list"]
+                        df = pd.DataFrame(raw_list, columns=[
+                            "timestamp", "open", "high", "low", "close", "volume", "turnover"
+                        ])
+                        df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
+                        df["price"] = df["close"].astype(float)
+                        return df[["timestamp", "price"]].sort_values("timestamp").reset_index(drop=True), None
+            except Exception:
+                pass
+
+            # انتقال تلقائي إلى Yahoo Finance إذا لم يرجع Bybit JSON صالحاً
             yf_sym = symbol.upper().replace("USDT", "-USD") if symbol.upper().endswith("USDT") else symbol.upper()
-            period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
-            ticker = yf.Ticker(yf_sym)
-            df = ticker.history(period=period_map.get(interval, "1mo"), interval=interval)
-            if not df.empty:
-                df = df.reset_index()
-                time_col = "Datetime" if "Datetime" in df.columns else "Date"
-                df["timestamp"] = pd.to_datetime(df[time_col])
-                df["price"] = df["Close"].astype(float)
-                return df[["timestamp", "price"]].dropna().sort_values("timestamp").reset_index(drop=True), None
-                
-            return None, f"تعذر جلب البيانات: {res.get('retMsg', 'تحقق من رمز العملة')}"
+            df_yf = fetch_from_yf(yf_sym)
+            if df_yf is not None and not df_yf.empty:
+                return df_yf, None
+            return None, f"تعذر جلب بيانات الكريبتو للرمز {symbol}. جرّب BTCUSDT أو BTC-USD."
 
         else:
-            period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
-            period = period_map.get(interval, "1mo")
-            ticker = yf.Ticker(symbol)
-            df = ticker.history(period=period, interval=interval)
-            if df.empty:
-                return None, "لم يتم العثور على بيانات لهذا الرمز. تأكد من كتابته بشكل صحيح."
-            df = df.reset_index()
-            time_col = "Datetime" if "Datetime" in df.columns else "Date"
-            df["timestamp"] = pd.to_datetime(df[time_col])
-            df["price"] = df["Close"].astype(float)
-            return df[["timestamp", "price"]].dropna().sort_values("timestamp").reset_index(drop=True), None
+            df_yf = fetch_from_yf(symbol)
+            if df_yf is None or df_yf.empty:
+                return None, f"لم يتم العثور على بيانات للرمز {symbol}. تأكد من كتابته بشكل صحيح (مثال: GC=F للذهب أو EURUSD=X للفوركس)."
+            return df_yf, None
 
     except Exception as e:
-        return None, str(e)
+        return None, f"حدث خطأ أثناء جلب البيانات: {e}"
+
 
 # ---------------------------------------------------------
 # 3. محرك الاختبار الخلفي (Backtest Engine)
