@@ -37,19 +37,47 @@ def laplace_prob_up(spot, target, mu, b):
 @st.cache_data(ttl=60)
 def fetch_data(market_type, symbol, interval="15m", limit=1000):
     try:
-        if market_type == "Crypto (Binance)":
-            url = "https://api.binance.com/api/v3/klines"
-            params = {"symbol": symbol.upper(), "interval": interval, "limit": limit}
+        if market_type == "Crypto (Bybit)":
+            # تحويل الإطار الزمني لصيغة Bybit V5
+            bybit_interval_map = {
+                "1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30",
+                "1h": "60", "2h": "120", "4h": "240", "1d": "D"
+            }
+            b_interval = bybit_interval_map.get(interval, "15")
+            
+            url = "https://api.bybit.com/v5/market/kline"
+            params = {
+                "category": "spot",
+                "symbol": symbol.upper(),
+                "interval": b_interval,
+                "limit": min(limit, 1000)
+            }
             res = requests.get(url, params=params, timeout=10).json()
-            if isinstance(res, dict) and "code" in res:
-                return None, f"خطأ من Binance: {res.get('msg')}"
-            df = pd.DataFrame(res, columns=[
-                "timestamp", "open", "high", "low", "close", "volume",
-                "close_time", "qav", "num_trades", "taker_base_vol", "taker_quote_vol", "ignore"
-            ])
-            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-            df["price"] = df["close"].astype(float)
-            return df[["timestamp", "price"]].sort_values("timestamp").reset_index(drop=True), None
+            
+            # إذا نجح الطلب من Bybit
+            if res.get("retCode") == 0 and res.get("result", {}).get("list"):
+                raw_list = res["result"]["list"]
+                # Bybit تُرجع البيانات مرتبة من الأحدث للأقدم، لذا نعكسها
+                df = pd.DataFrame(raw_list, columns=[
+                    "timestamp", "open", "high", "low", "close", "volume", "turnover"
+                ])
+                df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
+                df["price"] = df["close"].astype(float)
+                return df[["timestamp", "price"]].sort_values("timestamp").reset_index(drop=True), None
+            
+            # خط دفاع احتياطي: إذا حُظر السيرفر أو لم يُعثر على الرمز، نستخدم Yahoo Finance تلقائياً
+            yf_sym = symbol.upper().replace("USDT", "-USD") if symbol.upper().endswith("USDT") else symbol.upper()
+            period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
+            ticker = yf.Ticker(yf_sym)
+            df = ticker.history(period=period_map.get(interval, "1mo"), interval=interval)
+            if not df.empty:
+                df = df.reset_index()
+                time_col = "Datetime" if "Datetime" in df.columns else "Date"
+                df["timestamp"] = pd.to_datetime(df[time_col])
+                df["price"] = df["Close"].astype(float)
+                return df[["timestamp", "price"]].dropna().sort_values("timestamp").reset_index(drop=True), None
+                
+            return None, f"تعذر جلب البيانات من Bybit: {res.get('retMsg', 'خطأ غير معروف')}"
 
         else:
             # الذهب، الفوركس، والمؤشرات عبر Yahoo Finance المجاني
@@ -67,6 +95,7 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
 
     except Exception as e:
         return None, str(e)
+
 
 # ---------------------------------------------------------
 # 3. محرك الاختبار الخلفي (Backtest Engine)
@@ -170,13 +199,13 @@ st.warning("⚠️ **تنبيه بحثي (PAPER · SIM):** هذه أداة مح�
 
 # القائمة الجانبية للإعدادات
 st.sidebar.header("🌍 اختيار السوق والأصل")
-market_type = st.sidebar.selectbox(
+ market_type = st.sidebar.selectbox(
     "نوع السوق",
-    ["Crypto (Binance)", "الذهب والمعادن (Gold/Metals)", "الفوركس (Forex)", "المؤشرات والأسهم العالمية"]
+    ["Crypto (Bybit)", "الذهب والمعادن (Gold/Metals)", "الفوركس (Forex)", "المؤشرات والأسهم العالمية"]
 )
 
 default_symbols = {
-    "Crypto (Binance)": ("BTCUSDT", 0.30),
+    "Crypto (Bybit)": ("BTCUSDT", 0.30),
     "الذهب والمعادن (Gold/Metals)": ("GC=F", 0.15),
     "الفوركس (Forex)": ("EURUSD=X", 0.12),
     "المؤشرات والأسهم العالمية": ("^NDX", 0.25)
@@ -185,8 +214,12 @@ default_symbols = {
 def_sym, def_target = default_symbols[market_type]
 
 symbol_help = {
-    "Crypto (Binance)": "أمثلة: BTCUSDT, ETHUSDT, SOLUSDT, XAUUSDT",
+    "Crypto (Bybit)": "أمثلة: BTCUSDT, ETHUSDT, SOLUSDT, XAUTUSDT",
     "الذهب والمعادن (Gold/Metals)": "أمثلة: GC=F (عقود الذهب), SI=F (الفضة)",
+    "الفوركس (Forex)": "أمثلة: EURUSD=X, GBPUSD=X, USDJPY=X",
+    "المؤشرات والأسهم العالمية": "أمثلة: ^NDX (ناسداك), ^GSPC (S&P500), AAPL"
+}
+  "الذهب والمعادن (Gold/Metals)": "أمثلة: GC=F (عقود الذهب), SI=F (الفضة)",
     "الفوركس (Forex)": "أمثلة: EURUSD=X, GBPUSD=X, USDJPY=X",
     "المؤشرات والأسهم العالمية": "أمثلة: ^NDX (ناسداك), ^GSPC (S&P500), AAPL"
 }
