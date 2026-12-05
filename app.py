@@ -4,8 +4,6 @@ import numpy as np
 import requests
 import yfinance as yf
 import plotly.graph_objects as go
-import time
-from datetime import datetime
 
 # إعدادات الصفحة
 st.set_page_config(page_title="Quant Laplace - Global Markets", layout="wide", page_icon="📈")
@@ -32,13 +30,12 @@ def laplace_prob_up(spot, target, mu, b):
         return 1.0 - 0.5 * np.exp(-(mu - k) / b)
 
 # ---------------------------------------------------------
-# 2. جلب البيانات العالمية (كريبتو، ذهب، فوركس، مؤشرات)
+# 2. جلب البيانات العالمية (كريبتو عبر Bybit/Yahoo، ذهب، فوركس، مؤشرات)
 # ---------------------------------------------------------
 @st.cache_data(ttl=60)
 def fetch_data(market_type, symbol, interval="15m", limit=1000):
     try:
         if market_type == "Crypto (Bybit)":
-            # تحويل الإطار الزمني لصيغة Bybit V5
             bybit_interval_map = {
                 "1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30",
                 "1h": "60", "2h": "120", "4h": "240", "1d": "D"
@@ -54,10 +51,8 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
             }
             res = requests.get(url, params=params, timeout=10).json()
             
-            # إذا نجح الطلب من Bybit
             if res.get("retCode") == 0 and res.get("result", {}).get("list"):
                 raw_list = res["result"]["list"]
-                # Bybit تُرجع البيانات مرتبة من الأحدث للأقدم، لذا نعكسها
                 df = pd.DataFrame(raw_list, columns=[
                     "timestamp", "open", "high", "low", "close", "volume", "turnover"
                 ])
@@ -65,7 +60,7 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
                 df["price"] = df["close"].astype(float)
                 return df[["timestamp", "price"]].sort_values("timestamp").reset_index(drop=True), None
             
-            # خط دفاع احتياطي: إذا حُظر السيرفر أو لم يُعثر على الرمز، نستخدم Yahoo Finance تلقائياً
+            # خط دفاع احتياطي عبر Yahoo Finance في حال حظر IP الخادم
             yf_sym = symbol.upper().replace("USDT", "-USD") if symbol.upper().endswith("USDT") else symbol.upper()
             period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
             ticker = yf.Ticker(yf_sym)
@@ -77,10 +72,9 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
                 df["price"] = df["Close"].astype(float)
                 return df[["timestamp", "price"]].dropna().sort_values("timestamp").reset_index(drop=True), None
                 
-            return None, f"تعذر جلب البيانات من Bybit: {res.get('retMsg', 'خطأ غير معروف')}"
+            return None, f"تعذر جلب البيانات: {res.get('retMsg', 'تحقق من رمز العملة')}"
 
         else:
-            # الذهب، الفوركس، والمؤشرات عبر Yahoo Finance المجاني
             period_map = {"1m": "5d", "5m": "1mo", "15m": "1mo", "1h": "3mo", "1d": "2y"}
             period = period_map.get(interval, "1mo")
             ticker = yf.Ticker(symbol)
@@ -96,7 +90,6 @@ def fetch_data(market_type, symbol, interval="15m", limit=1000):
     except Exception as e:
         return None, str(e)
 
-
 # ---------------------------------------------------------
 # 3. محرك الاختبار الخلفي (Backtest Engine)
 # ---------------------------------------------------------
@@ -105,16 +98,14 @@ def run_backtest(df, window, horizon, target_pct, edge_thresh, stake_frac, max_s
     timestamps = df["timestamp"].values
     n = len(prices)
     
-    # حساب العوائد اللوغاريتمية للأفق المحدد
     log_returns = np.log(prices[horizon:] / prices[:-horizon])
     
     results = {"naive": [], "realistic": []}
     bankroll = {"naive": initial_bankroll, "realistic": initial_bankroll}
     
-    np.random.seed(42) # لتثبيت الضوضاء العشوائية للمقارنة العادلة
+    np.random.seed(42)
     
     for t in range(window + horizon, n - horizon):
-        # نافذة تاريخية صارمة بدون استشراف للمستقبل (No Lookahead)
         hist_returns = log_returns[t - window - horizon : t - horizon]
         mu, b = fit_laplace(hist_returns)
         if mu is None:
@@ -124,11 +115,9 @@ def run_backtest(df, window, horizon, target_pct, edge_thresh, stake_frac, max_s
         target = spot * (1 + target_pct / 100.0)
         model_p_up = laplace_prob_up(spot, target, mu, b)
         
-        # السعر الفعلي المستقبلي (Ground Truth)
         actual_future_price = prices[t + horizon]
         won = actual_future_price >= target
         
-        # تسعير السوق في السيناريوهين
         noise = np.random.normal(0, 0.04)
         market_prices = {
             "naive": 0.50,
@@ -141,13 +130,11 @@ def run_backtest(df, window, horizon, target_pct, edge_thresh, stake_frac, max_s
             mkt_p = market_prices[mode]
             edge = model_p_up - mkt_p
             
-            # الدخول فقط عند تجاوز حد الأفضلية (Edge)
             if edge > edge_thresh:
                 stake = min(bankroll[mode] * stake_frac, max_stake)
                 fee = stake * (fee_pct / 100.0)
                 
                 if won:
-                    # ربح عقد ثنائي / خيار بناءً على سعر السوق
                     payout = stake * ((1.0 - mkt_p) / mkt_p)
                     pnl = payout - fee
                 else:
@@ -178,7 +165,6 @@ def summarize_trades(df_trades, initial_bankroll):
     total_pnl = df_trades["pnl"].sum()
     final_br = df_trades["bankroll"].iloc[-1]
     
-    # حساب أقصى تراجع (Max Drawdown)
     cum_max = df_trades["bankroll"].cummax()
     dd = ((cum_max - df_trades["bankroll"]) / cum_max) * 100
     max_dd = dd.max() if not dd.empty else 0
@@ -197,9 +183,8 @@ def summarize_trades(df_trades, initial_bankroll):
 st.title("📊 Quant Laplace — مختبر الاحتمالات للأسواق العالمية")
 st.warning("⚠️ **تنبيه بحثي (PAPER · SIM):** هذه أداة محاكاة وتحليل إحصائي فقط وليست نصيحة مالية. الأداء التاريخي لا يضمن النتائج المستقبلية، ولا يقوم التطبيق بتنفيذ أي صفقات حقيقية تلقائياً.")
 
-# القائمة الجانبية للإعدادات
 st.sidebar.header("🌍 اختيار السوق والأصل")
- market_type = st.sidebar.selectbox(
+market_type = st.sidebar.selectbox(
     "نوع السوق",
     ["Crypto (Bybit)", "الذهب والمعادن (Gold/Metals)", "الفوركس (Forex)", "المؤشرات والأسهم العالمية"]
 )
@@ -219,10 +204,6 @@ symbol_help = {
     "الفوركس (Forex)": "أمثلة: EURUSD=X, GBPUSD=X, USDJPY=X",
     "المؤشرات والأسهم العالمية": "أمثلة: ^NDX (ناسداك), ^GSPC (S&P500), AAPL"
 }
-  "الذهب والمعادن (Gold/Metals)": "أمثلة: GC=F (عقود الذهب), SI=F (الفضة)",
-    "الفوركس (Forex)": "أمثلة: EURUSD=X, GBPUSD=X, USDJPY=X",
-    "المؤشرات والأسهم العالمية": "أمثلة: ^NDX (ناسداك), ^GSPC (S&P500), AAPL"
-}
 
 symbol = st.sidebar.text_input("رمز الأصل (Symbol)", value=def_sym, help=symbol_help[market_type])
 interval = st.sidebar.selectbox("الإطار الزمني (Timeframe)", ["5m", "15m", "1h", "1d"], index=1)
@@ -239,7 +220,6 @@ stake_frac = st.sidebar.slider("حجم الصفقة من رأس المال (%)",
 max_stake = st.sidebar.number_input("الحد الأقصى للصفقة ($)", value=100.0)
 fee_pct = st.sidebar.number_input("العمولة / السبريد (%)", value=1.0, step=0.1)
 
-# التبويبات الرئيسية
 tab1, tab2 = st.tabs(["🧪 الاختبار الخلفي الشامل (Backtest)", "📡 المراقب الحي والتنبيهات (Live Alert)"])
 
 with tab1:
@@ -279,7 +259,6 @@ with tab1:
                 c3.metric("الرصيد النهائي", f"${sum_naive['final_bankroll']}", f"{sum_naive['total_pnl']}$")
                 st.write(f"**أقصى تراجع (Max Drawdown):** {sum_naive['max_dd']}%")
             
-            # رسم منحنى رأس المال
             if not df_real.empty or not df_naive.empty:
                 fig = go.Figure()
                 if not df_real.empty:
